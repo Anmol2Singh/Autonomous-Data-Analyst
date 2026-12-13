@@ -95,9 +95,13 @@ class SchemaKnowledgeGraph:
                     cols_set.add(col_str)
                     col_id = f"col:{path.name}:{tbl}:{col_str}"
                     dtype_str = str(df[col].dtype)
+                    try:
+                        is_unique_id = len(df) > 0 and df[col].nunique(dropna=True) == len(df) and col_str.lower().endswith("_id")
+                    except TypeError:
+                        is_unique_id = False
                     is_pk = (
                         col_str.lower() in {"id", f"{tbl.lower()}_id", "order_id", "patient_id", "student_id", "customer_id"}
-                        or (len(df) > 0 and df[col].nunique(dropna=True) == len(df) and col_str.lower().endswith("_id"))
+                        or is_unique_id
                     )
                     if is_pk:
                         pks.append(col_str)

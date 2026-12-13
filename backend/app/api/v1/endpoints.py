@@ -27,6 +27,15 @@ from app.api.v1.schemas import (
     HealthResponse,
 )
 from app.config import BACKEND_DIR, settings
+from app.core.analytics_studio import (
+    dashboard_store,
+    execute_notebook_cell,
+    execute_readonly_sql_query,
+    project_store,
+    run_predictive_pipeline,
+    run_statistical_analysis,
+    semantic_store,
+)
 from app.core.graphrag import knowledge_graph
 from app.core.ingestion import SUPPORTED_FILE_EXTENSIONS, dataset_catalog, load_dataframe
 from app.core.lineage import get_run_record, list_runs, replay_run_deterministically, trace_chart_element_to_records
@@ -451,6 +460,57 @@ async def get_llm_status() -> dict[str, Any]:
     }
 
 
+@router.get("/llm/models")
+async def list_available_llm_models() -> dict[str, Any]:
+    result = await llm_client.validate_and_fetch_models()
+    return {
+        **result,
+        "status": llm_client.get_provider_status(),
+    }
+
+
+@router.post("/llm/validate-key")
+async def validate_and_configure_llm_key(payload: dict[str, Any]) -> dict[str, Any]:
+    api_key = str(payload.get("api_key", "")).strip()
+    base_url = str(payload.get("base_url") or settings.llm_base_url).strip()
+    provider_name = str(payload.get("provider_name") or settings.llm_provider_name).strip()
+    persist = bool(payload.get("persist", True))
+
+    result = await llm_client.validate_and_fetch_models(api_key=api_key, base_url=base_url)
+    if result.get("valid") and persist:
+        settings.llm_api_key = api_key
+        settings.llm_base_url = base_url
+        settings.llm_provider_name = provider_name
+        models: list[str] = result.get("models", [])
+        if models:
+            if settings.fast_model not in models:
+                settings.fast_model = next((m for m in models if "lite" in m.lower() or "flash" in m.lower()), models[0])
+            if settings.reasoning_model not in models:
+                settings.reasoning_model = next((m for m in models if "flash" in m.lower() or "pro" in m.lower()), models[0])
+        security_ledger.record("Layer 2 — Permission & Access Control", "llm_key_updated", "allowed", f"Provider {provider_name} configured ({len(models)} models).")
+    elif not result.get("valid"):
+        security_ledger.record("Layer 2 — Permission & Access Control", "llm_key_validation_failed", "blocked", str(result.get("error", "Invalid API key")))
+
+    return {
+        **result,
+        "status": llm_client.get_provider_status(),
+    }
+
+
+@router.post("/llm/select-model")
+async def select_llm_models(payload: dict[str, Any]) -> dict[str, Any]:
+    fast_model = str(payload.get("fast_model", "")).strip()
+    reasoning_model = str(payload.get("reasoning_model", "")).strip()
+    if not fast_model and not reasoning_model:
+        raise HTTPException(status_code=400, detail="Provide fast_model or reasoning_model.")
+    if fast_model:
+        settings.fast_model = fast_model
+    if reasoning_model:
+        settings.reasoning_model = reasoning_model
+    security_ledger.record("Layer 2 — Permission & Access Control", "llm_model_selected", "allowed", f"fast={settings.fast_model}, reasoning={settings.reasoning_model}")
+    return llm_client.get_provider_status()
+
+
 @router.get("/datasets/catalog")
 async def get_datasets_catalog() -> list[dict[str, Any]]:
     _ensure_dirs()
@@ -486,13 +546,18 @@ async def override_dataset_domain(dataset_id: str, payload: dict[str, Any]) -> d
 
 
 @router.delete("/datasets/{dataset_id}")
-async def delete_uploaded_dataset(dataset_id: str) -> dict[str, bool]:
+async def delete_dataset(dataset_id: str) -> dict[str, bool]:
     safe_id = _safe_filename(dataset_id)
-    target = UPLOADS_DIR / safe_id
-    if not target.exists():
-        raise HTTPException(status_code=404, detail="Uploaded dataset not found (built-in demo datasets are protected).")
-    target.unlink(missing_ok=True)
+    deleted = False
+    for folder in (UPLOADS_DIR, DATA_DIR):
+        target = folder / safe_id
+        if target.exists() and target.is_file():
+            target.unlink(missing_ok=True)
+            deleted = True
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Dataset not found.")
     dataset_catalog.remove(safe_id)
+    security_ledger.record("Layer 2 — Permission & Access Control", "dataset_deleted", "allowed", f"Deleted dataset {safe_id}")
     return {"deleted": True}
 
 
@@ -622,3 +687,121 @@ async def get_research_benchmarks() -> dict[str, Any]:
 @router.post("/research/benchmarks/run")
 async def trigger_research_benchmark() -> dict[str, Any]:
     return run_loop_engineering_benchmark()
+
+
+# --- ADA 2.0 Analytical Workspace Endpoints (SQL, Python, Stats, ML, Semantic, Projects, Dashboards) ---
+
+
+@router.post("/sql/execute")
+async def run_sql_workspace_query(payload: dict[str, Any]) -> dict[str, Any]:
+    dataset_id = str(payload.get("dataset_id", "")).strip()
+    sql_query = str(payload.get("sql", "")).strip()
+    table_name = payload.get("table_name")
+    if not dataset_id or not sql_query:
+        raise HTTPException(status_code=400, detail="dataset_id and sql are required.")
+    path = _resolve_dataset_path(dataset_id)
+    result = execute_readonly_sql_query(path, sql_query, table_name=table_name)
+    outcome = "allowed" if result["success"] else "blocked"
+    security_ledger.record("Layer 2 — Permission & Access Control", "sql_workspace_execute", outcome, f"{dataset_id}: {sql_query[:100]}")
+    return result
+
+
+@router.post("/python/execute")
+async def run_python_notebook_cell(payload: dict[str, Any]) -> dict[str, Any]:
+    dataset_id = str(payload.get("dataset_id", "")).strip()
+    code = str(payload.get("code", "")).strip()
+    if not dataset_id or not code:
+        raise HTTPException(status_code=400, detail="dataset_id and code are required.")
+    path = _resolve_dataset_path(dataset_id)
+    result = execute_notebook_cell(path, code)
+    outcome = "allowed" if result["success"] else "blocked"
+    security_ledger.record("Layer 3 — Runtime Monitoring", "python_notebook_execute", outcome, f"{dataset_id}: exit={result['exit_code']}")
+    return result
+
+
+@router.post("/analytics/statistics")
+async def run_statistics_toolkit(payload: dict[str, Any]) -> dict[str, Any]:
+    dataset_id = str(payload.get("dataset_id", "")).strip()
+    method = str(payload.get("method", "descriptive")).strip()
+    columns = list(payload.get("columns", []))
+    group_col = payload.get("group_col")
+    table_name = payload.get("table_name")
+    path = _resolve_dataset_path(dataset_id)
+    df = load_dataframe(path, table_name=table_name)
+    try:
+        return run_statistical_analysis(df, method=method, columns=columns, group_col=group_col)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/analytics/predict")
+async def run_predictive_studio(payload: dict[str, Any]) -> dict[str, Any]:
+    dataset_id = str(payload.get("dataset_id", "")).strip()
+    problem_type = str(payload.get("problem_type", "regression")).strip()
+    target_col = payload.get("target_col")
+    feature_cols = list(payload.get("feature_cols", []))
+    model_name = str(payload.get("model_name", "random_forest")).strip()
+    table_name = payload.get("table_name")
+    path = _resolve_dataset_path(dataset_id)
+    df = load_dataframe(path, table_name=table_name)
+    try:
+        return run_predictive_pipeline(
+            df,
+            problem_type=problem_type,
+            target_col=target_col,
+            feature_cols=feature_cols,
+            model_name=model_name,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/semantic/metrics")
+async def list_semantic_metrics() -> list[dict[str, Any]]:
+    return semantic_store.list_all()
+
+
+@router.post("/semantic/metrics")
+async def upsert_semantic_metric(payload: dict[str, Any]) -> dict[str, Any]:
+    if not str(payload.get("name", "")).strip() or not str(payload.get("formula", "")).strip():
+        raise HTTPException(status_code=400, detail="Metric name and formula are required.")
+    return semantic_store.upsert(dict(payload))
+
+
+@router.delete("/semantic/metrics/{metric_id}")
+async def delete_semantic_metric(metric_id: str) -> dict[str, Any]:
+    return {"deleted": semantic_store.delete(metric_id)}
+
+
+@router.get("/projects")
+async def list_projects() -> list[dict[str, Any]]:
+    return project_store.list_all()
+
+
+@router.post("/projects")
+async def upsert_project(payload: dict[str, Any]) -> dict[str, Any]:
+    if not str(payload.get("name", "")).strip():
+        raise HTTPException(status_code=400, detail="Project name is required.")
+    return project_store.upsert(dict(payload))
+
+
+@router.delete("/projects/{project_id}")
+async def delete_project(project_id: str) -> dict[str, Any]:
+    return {"deleted": project_store.delete(project_id)}
+
+
+@router.get("/dashboards")
+async def list_dashboards() -> list[dict[str, Any]]:
+    return dashboard_store.list_all()
+
+
+@router.post("/dashboards")
+async def upsert_dashboard(payload: dict[str, Any]) -> dict[str, Any]:
+    if not str(payload.get("name", "")).strip():
+        raise HTTPException(status_code=400, detail="Dashboard name is required.")
+    return dashboard_store.upsert(dict(payload))
+
+
+@router.delete("/dashboards/{dashboard_id}")
+async def delete_dashboard(dashboard_id: str) -> dict[str, Any]:
+    return {"deleted": dashboard_store.delete(dashboard_id)}

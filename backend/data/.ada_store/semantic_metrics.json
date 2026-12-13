@@ -1,0 +1,24 @@
+[
+  {
+    "id": "net_profit",
+    "name": "Net Profit",
+    "formula": "revenue - expense",
+    "unit": "currency",
+    "description": "Total revenue minus applicable expenses.",
+    "synonyms": [
+      "profit",
+      "net_income"
+    ]
+  },
+  {
+    "id": "profit_margin",
+    "name": "Profit Margin (%)",
+    "formula": "(net_profit / revenue) * 100",
+    "unit": "%",
+    "description": "Net profit expressed as a percentage of revenue.",
+    "synonyms": [
+      "margin",
+      "net_margin"
+    ]
+  }
+]

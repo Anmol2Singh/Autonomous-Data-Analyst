@@ -75,9 +75,13 @@ export function DatasetManagerPanel({
   };
 
   const handleDelete = async (id: string) => {
+    if (!window.confirm(`Delete dataset "${id}"?`)) return;
     const res = await fetch(`${apiBase}/datasets/${encodeURIComponent(id)}`, { method: "DELETE" });
     if (res.ok) onRefresh();
-    else alert("Built-in demonstration datasets are protected.");
+    else {
+      const err = await res.json().catch(() => ({}));
+      alert(err.detail || "Failed to delete dataset.");
+    }
   };
 
   return (
@@ -188,16 +192,14 @@ export function DatasetManagerPanel({
                       >
                         <Eye className="h-3.5 w-3.5" />
                       </button>
-                      {c.source_type !== "sample" && (
-                        <button
-                          type="button"
-                          onClick={() => handleDelete(c.dataset_id)}
-                          title="Delete uploaded dataset"
-                          className="rounded-lg border border-slate-300 dark:border-slate-700 p-1.5 text-rose-500"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleDelete(c.dataset_id)}
+                        title="Delete dataset"
+                        className="rounded-lg border border-slate-300 dark:border-slate-700 p-1.5 text-rose-500 hover:bg-rose-500/10"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
                     </div>
                   </td>
                 </tr>

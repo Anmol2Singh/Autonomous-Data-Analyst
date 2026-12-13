@@ -1,0 +1,9 @@
+[
+  {
+    "id": "default-workspace",
+    "name": "Default Enterprise Workspace",
+    "description": "Primary multi-agent analytics workspace.",
+    "archived": false,
+    "created_at": "2026-12-13T11:24:48.975939+00:00"
+  }
+]

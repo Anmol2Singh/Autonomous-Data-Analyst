@@ -1,12 +1,14 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { DashboardGrid, type ActiveTab } from "@/components/DashboardGrid";
 import type { AttemptRecord, RunSummary } from "@/components/ExecutionLabPanel";
 import type { CatalogEntry } from "@/components/DatasetManagerPanel";
 import type { GraphNode, GraphEdge } from "@/components/KnowledgeGraphPanel";
 import type { SecurityPosture } from "@/components/SecurityAuditPanel";
 import type { BenchmarkReport, PaperRefItem } from "@/components/ResearchLabPanel";
+import type { SemanticMetric } from "@/components/SemanticLayerPanel";
+import type { SavedDashboard } from "@/components/DashboardBuilderPanel";
 import type {
   DatasetListItem,
   DatasetProfile,
@@ -84,6 +86,13 @@ export default function HomePage() {
   const [autoDashboard, setAutoDashboard] = useState<Record<string, unknown> | null>(null);
   const [isAutoDashLoading, setIsAutoDashLoading] = useState(false);
 
+  // ADA 2.0 state
+  const [semanticMetrics, setSemanticMetrics] = useState<SemanticMetric[]>([]);
+  const [dashboards, setDashboards] = useState<SavedDashboard[]>([]);
+  const [projects, setProjects] = useState<{ id: string; name: string }[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState<string>("default-workspace");
+  const abortControllerRef = useRef<AbortController | null>(null);
+
   useEffect(() => {
     const saved = window.localStorage.getItem("ada_theme");
     const initial = saved === "light" ? "light" : "dark";
@@ -91,17 +100,24 @@ export default function HomePage() {
     document.documentElement.classList.toggle("dark", initial === "dark");
   }, []);
 
+  const handleSetTheme = (mode: "dark" | "light" | "system") => {
+    const resolved =
+      mode === "system"
+        ? window.matchMedia("(prefers-color-scheme: dark)").matches
+          ? "dark"
+          : "light"
+        : mode;
+    setTheme(resolved);
+    document.documentElement.classList.toggle("dark", resolved === "dark");
+    window.localStorage.setItem("ada_theme", resolved);
+  };
+
   const handleToggleTheme = () => {
-    setTheme((prev) => {
-      const next = prev === "dark" ? "light" : "dark";
-      document.documentElement.classList.toggle("dark", next === "dark");
-      window.localStorage.setItem("ada_theme", next);
-      return next;
-    });
+    handleSetTheme(theme === "dark" ? "light" : "dark");
   };
 
   const loadGlobalMetadata = useCallback(async () => {
-    const [wRes, aRes, wfRes, dRes, repRes, catRes, runsRes, graphRes, secRes, bmRes, llmRes] = await Promise.all([
+    const [wRes, aRes, wfRes, dRes, repRes, catRes, runsRes, graphRes, secRes, bmRes, llmRes, semRes, dashRes, projRes] = await Promise.all([
       fetch(`${API_BASE}/monitor/watches`).then((r) => r.json()).catch(() => []),
       fetch(`${API_BASE}/monitor/alerts`).then((r) => r.json()).catch(() => []),
       fetch(`${API_BASE}/workflows`).then((r) => r.json()).catch(() => []),
@@ -113,6 +129,9 @@ export default function HomePage() {
       fetch(`${API_BASE}/security/posture`).then((r) => r.json()).catch(() => null),
       fetch(`${API_BASE}/research/benchmarks`).then((r) => r.json()).catch(() => null),
       fetch(`${API_BASE}/llm/status`).then((r) => r.json()).catch(() => null),
+      fetch(`${API_BASE}/semantic/metrics`).then((r) => r.json()).catch(() => []),
+      fetch(`${API_BASE}/dashboards`).then((r) => r.json()).catch(() => []),
+      fetch(`${API_BASE}/projects`).then((r) => r.json()).catch(() => []),
     ]);
     setWatches(Array.isArray(wRes) ? wRes : []);
     setAlerts(Array.isArray(aRes) ? aRes : []);
@@ -125,6 +144,9 @@ export default function HomePage() {
     if (secRes) setSecurityPosture(secRes);
     if (bmRes) setBenchmarkData(bmRes);
     if (llmRes) setLlmStatus(llmRes);
+    setSemanticMetrics(Array.isArray(semRes) ? semRes : []);
+    setDashboards(Array.isArray(dashRes) ? dashRes : []);
+    setProjects(Array.isArray(projRes) ? projRes : []);
   }, []);
 
   useEffect(() => {
@@ -221,10 +243,14 @@ export default function HomePage() {
     setCurrentAttempts([]);
     setLineageResult(null);
 
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     try {
       const response = await fetch(`${API_BASE}/analyze/stream`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           dataset_id: selectedDatasetId,
           query: activeQuery,
@@ -555,12 +581,83 @@ export default function HomePage() {
         setIsAutoDashLoading(true);
         try {
           const res = await fetch(`${API_BASE}/datasets/${encodeURIComponent(target)}/dashboard`, { method: "POST" });
-          if (res.ok) setAutoDashboard(await res.json());
+          if (res.ok) {
+            const dashData = await res.json();
+            setAutoDashboard(dashData);
+            const charts = Array.isArray(dashData.charts) ? dashData.charts : [];
+            const widgets = charts.map((c: { chart_id?: string; title?: string; plotly_spec?: unknown; figure?: unknown }, idx: number) => ({
+              id: c.chart_id || `auto-${Date.now()}-${idx}`,
+              kind: "chart",
+              title: c.title || `Chart ${idx + 1}`,
+              chart: c.plotly_spec || c.figure,
+            }));
+            if (widgets.length > 0) {
+              await fetch(`${API_BASE}/dashboards`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  id: `auto-${target}`,
+                  name: `Auto-Dashboard — ${target}`,
+                  template: "HL-G / LL-G Autonomous",
+                  dataset_id: target,
+                  widgets,
+                }),
+              });
+              await loadGlobalMetadata();
+            }
+          }
         } finally {
           setIsAutoDashLoading(false);
         }
       }}
       isAutoDashLoading={isAutoDashLoading}
+      onStopAnalysis={() => {
+        abortControllerRef.current?.abort();
+        setIsRunning(false);
+      }}
+      onRefreshLlmStatus={loadGlobalMetadata}
+      onSetTheme={handleSetTheme}
+      semanticMetrics={semanticMetrics}
+      onSaveSemanticMetric={async (metric) => {
+        await fetch(`${API_BASE}/semantic/metrics`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(metric),
+        });
+        await loadGlobalMetadata();
+      }}
+      onDeleteSemanticMetric={async (id) => {
+        await fetch(`${API_BASE}/semantic/metrics/${id}`, { method: "DELETE" });
+        await loadGlobalMetadata();
+      }}
+      dashboards={dashboards}
+      onSaveDashboard={async (dash) => {
+        await fetch(`${API_BASE}/dashboards`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(dash),
+        });
+        await loadGlobalMetadata();
+      }}
+      onDeleteDashboard={async (id) => {
+        await fetch(`${API_BASE}/dashboards/${id}`, { method: "DELETE" });
+        await loadGlobalMetadata();
+      }}
+      projects={projects}
+      activeProjectId={activeProjectId}
+      onSelectProject={setActiveProjectId}
+      onCreateProject={async (name) => {
+        const res = await fetch(`${API_BASE}/projects`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name }),
+        });
+        if (res.ok) {
+          const created = await res.json();
+          setActiveProjectId(created.id);
+          await loadGlobalMetadata();
+        }
+      }}
     />
   );
 }

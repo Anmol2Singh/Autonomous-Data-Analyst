@@ -30,6 +30,14 @@ class LLMResponse:
     used_fallback: bool = False
 
 
+def mask_api_key(key: str) -> str:
+    if not key:
+        return ""
+    if len(key) <= 4:
+        return "••••"
+    return "••••" + key[-4:]
+
+
 class LLMClient:
     """Server-side AI provider abstraction with fallback, token tracking & streaming."""
 
@@ -38,21 +46,34 @@ class LLMClient:
         api_key: str | None = None,
         base_url: str | None = None,
     ) -> None:
-        self._api_key = api_key or settings.llm_api_key
-        self._base_url = base_url or settings.llm_base_url
+        self._explicit_api_key = api_key
+        self._explicit_base_url = base_url
         self._client: AsyncOpenAI | None = None
+        self._client_key_sig: tuple[str, str] | None = None
         self._fallback_client: AsyncOpenAI | None = None
 
+    @property
+    def _api_key(self) -> str:
+        return self._explicit_api_key or settings.llm_api_key
+
+    @property
+    def _base_url(self) -> str:
+        return self._explicit_base_url or settings.llm_base_url
+
     def _get_client(self) -> AsyncOpenAI:
-        if self._client is None:
-            if not self._api_key:
-                raise RuntimeError("LLM_API_KEY is not configured in backend/.env")
+        key = self._api_key
+        url = self._base_url
+        if not key:
+            raise RuntimeError("LLM_API_KEY is not configured in backend/.env or Settings")
+        sig = (key, url)
+        if self._client is None or self._client_key_sig != sig:
             self._client = AsyncOpenAI(
-                api_key=self._api_key,
-                base_url=self._base_url,
+                api_key=key,
+                base_url=url,
                 timeout=20.0,
                 max_retries=0,
             )
+            self._client_key_sig = sig
         return self._client
 
     def _get_fallback_client(self) -> AsyncOpenAI | None:
@@ -75,11 +96,67 @@ class LLMClient:
             "provider_name": settings.llm_provider_name,
             "base_url": self._base_url,
             "configured": bool(self._api_key),
+            "key_masked": mask_api_key(self._api_key),
             "fast_model": settings.fast_model,
             "reasoning_model": settings.reasoning_model,
             "fallback_configured": bool(settings.fallback_api_key and settings.fallback_model),
             "fallback_model": settings.fallback_model or None,
         }
+
+    async def validate_and_fetch_models(
+        self,
+        api_key: str | None = None,
+        base_url: str | None = None,
+    ) -> dict[str, Any]:
+        key = (api_key if api_key is not None else self._api_key).strip()
+        url = (base_url or self._base_url).strip().rstrip("/")
+        if not key:
+            return {"valid": False, "error": "API key cannot be empty.", "models": []}
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                r = await client.get(
+                    f"{url}/models",
+                    headers={"Authorization": f"Bearer {key}"},
+                )
+            if r.status_code in (400, 401, 403):
+                return {
+                    "valid": False,
+                    "error": f"Invalid API key (HTTP {r.status_code}). Please check your key and provider URL.",
+                    "models": [],
+                }
+            if r.status_code >= 400:
+                return {
+                    "valid": False,
+                    "error": f"Provider returned HTTP {r.status_code} while validating key.",
+                    "models": [],
+                }
+            payload = r.json()
+            raw_models = payload.get("data", []) if isinstance(payload, dict) else []
+            cleaned: list[str] = []
+            seen: set[str] = set()
+            for item in raw_models:
+                mid = str(item.get("id", "")).strip()
+                if mid.startswith("models/"):
+                    mid = mid[len("models/"):]
+                lower = mid.lower()
+                if not mid or any(skip in lower for skip in ("embedding", "imagen", "veo", "tts", "audio", "robotics", "aqa")):
+                    continue
+                if mid not in seen:
+                    seen.add(mid)
+                    cleaned.append(mid)
+            if not cleaned:
+                return {
+                    "valid": False,
+                    "error": "No compatible chat/generative models were returned for this API key.",
+                    "models": [],
+                }
+            return {"valid": True, "error": None, "models": cleaned}
+        except Exception as exc:
+            return {
+                "valid": False,
+                "error": f"Failed to reach provider ({exc}). Check your network or Base URL.",
+                "models": [],
+            }
 
     async def check_availability(self) -> dict[str, Any]:
         if not self._api_key:
@@ -90,7 +167,7 @@ class LLMClient:
                     f"{self._base_url.rstrip('/')}/models",
                     headers={"Authorization": f"Bearer {self._api_key}"},
                 )
-                return {"available": r.status_code < 500, "status_code": r.status_code, "provider": settings.llm_provider_name}
+                return {"available": r.status_code < 400, "status_code": r.status_code, "provider": settings.llm_provider_name}
         except Exception as exc:
             return {"available": False, "reason": str(exc)}
 

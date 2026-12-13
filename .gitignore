@@ -29,3 +29,5 @@ backend/.env
 *.sh
 *.zip
 *.txt
+
+docs
